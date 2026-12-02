@@ -1,0 +1,110 @@
+<?php
+/**
+ * Legacy PatientManager (PHP 5.6 style)
+ *
+ * Intentional issues for training:
+ *  - PHP 4-style constructor (PatientManager() instead of __construct()) -> removed in PHP 8.0
+ *  - Undeclared dynamic property ($this->last_query) -> deprecated in PHP 8.2
+ *  - Removed each() loop -> removed in PHP 8.0
+ * Fixed in this file (ticket MED-101):
+ *  - Keyword search is limited to the current tenant
+ *  - Status filter no longer compares text with the number 0
+ */
+
+require_once dirname(__FILE__) . '/../config/db.php';
+require_once dirname(__FILE__) . '/../includes/helpers.php';
+
+class PatientManager {
+    var $tenant_id; // Legacy PHP 4 'var' keyword
+
+    // PHP 4-style constructor
+    function PatientManager($tenant_id) {
+        $this->tenant_id = (int)$tenant_id;
+    }
+
+    /**
+     * Search patients by keyword and optional status filter.
+     * MED-101: AND is evaluated before OR in SQL, so the keyword conditions must stay
+     * inside parentheses. Without them, a last name or MRN match can return
+     * another tenant's patient.
+     */
+    function searchPatients($keyword = '', $status = '') {
+        $sql = "SELECT id, tenant_id, mrn, first_name, last_name, dob, gender, phone, email, insurance_provider, status "
+             . "FROM patients WHERE tenant_id = " . $this->tenant_id;
+
+        if ($keyword != '') {
+            $safe = db_escape($keyword);
+            // MED-101: keep these parentheses so the tenant check applies to every condition.
+            $sql .= " AND (first_name LIKE '%" . $safe . "%' OR last_name LIKE '%" . $safe . "%' OR mrn = '" . $safe . "')";
+        }
+
+        // MED-101: '' and '0' (used by legacy bookmarks) mean "all statuses".
+        // Compare as text, not with the number 0: PHP 5.6 treats 'pending' == 0 as true,
+        // which skipped the filter, but PHP 8 treats it as false.
+        // The (string) cast also treats a missing status (null) as ''.
+        if ((string)$status !== '' && (string)$status !== '0') {
+            $sql .= " AND status = '" . db_escape($status) . "'";
+        }
+
+        $sql .= " ORDER BY last_name ASC, first_name ASC";
+
+        // Dynamic property (deprecated in PHP 8.2)
+        $this->last_query = $sql;
+
+        $result = db_query($sql);
+        $rows = db_fetch_all($result);
+
+        // Legacy each() usage (deprecated PHP 7.2, removed PHP 8.0)
+        $formatted = array();
+        reset($rows);
+        while (list($idx, $patient) = each($rows)) {
+            $patient['full_name'] = $patient['first_name'] . ' ' . $patient['last_name'];
+            $formatted[] = $patient;
+        }
+
+        return $formatted;
+    }
+
+    function getPatientById($patient_id) {
+        $sql = "SELECT * FROM patients WHERE id = " . (int)$patient_id
+             . " AND tenant_id = " . $this->tenant_id . " LIMIT 1";
+        $res = db_query($sql);
+        if ($res && mysql_num_rows($res) == 1) {
+            return mysql_fetch_assoc($res);
+        }
+        return null;
+    }
+
+    function createPatient($data) {
+        $mrn        = db_escape(sanitize_input($data['mrn']));
+        $first_name = db_escape(sanitize_input($data['first_name']));
+        $last_name  = db_escape(sanitize_input($data['last_name']));
+        $dob        = !empty($data['dob']) ? db_escape($data['dob']) : '0000-00-00';
+        $gender     = db_escape($data['gender']);
+        $national_id = db_escape(sanitize_input($data['national_id']));
+        $phone      = db_escape(sanitize_input($data['phone']));
+        $email      = db_escape(sanitize_input($data['email']));
+        $address    = db_escape(sanitize_input($data['address']));
+        $insurance  = db_escape(sanitize_input($data['insurance_provider']));
+        $policy_no  = db_escape(sanitize_input($data['insurance_policy_no']));
+
+        if ($email != '' && !validate_email_legacy($email)) {
+            return array('error' => 'Invalid email format');
+        }
+        if ($phone != '' && !validate_phone_legacy($phone)) {
+            return array('error' => 'Invalid phone format');
+        }
+
+        $sql = "INSERT INTO patients "
+             . "(tenant_id, mrn, first_name, last_name, dob, gender, national_id, phone, email, address, insurance_provider, insurance_policy_no, status) "
+             . "VALUES (" . $this->tenant_id . ", '$mrn', '$first_name', '$last_name', '$dob', '$gender', '$national_id', '$phone', '$email', '$address', '$insurance', '$policy_no', 'active')";
+
+        if (db_query($sql)) {
+            $new_id = db_last_insert_id();
+            // PCI/PII HAZARD: Logs full $data including national_id and address
+            log_crm_event('info', 'Patient created', array('patient_id' => $new_id, 'payload' => $data));
+            return array('id' => $new_id);
+        }
+        return array('error' => 'Failed to create patient');
+    }
+}

@@ -1,0 +1,103 @@
+# MED-101 Output: Patient Search Tenant Leak and Status Filter
+
+- **Original ticket**: `tickets/MED-101_bug_patient_search_tenant_leak.md`
+- **Type**: Bug (High Severity: Security / Data Isolation)
+- **Status**: Both bugs are fixed in the code. **Not run or tested.** Two acceptance criteria are still open.
+- **Code changed**: `classes/PatientManager.php`, only two lines of logic in `searchPatients()`, plus comments
+
+Paths are relative to `training/`. Line numbers refer to the fixed code unless marked "original".
+
+## Confirmed findings
+
+`public/patients.php:15-16` passes the session's tenant ID to `PatientManager`. Lines 30-33 pass `q` and `status` to `searchPatients()`, which builds the SQL. `config/db.php:37-44` runs that SQL as given. Both bugs were in `searchPatients()`.
+
+### Bug 1: Search showed another clinic's patients
+
+**Cause:** SQL evaluates `AND` before `OR`. Without parentheses, the tenant check applied only to the first name match. A last name or MRN match could return any clinic's patient.
+
+Before (original line 38):
+
+```php
+$sql .= " AND first_name LIKE '%" . $safe . "%' OR last_name LIKE '%" . $safe . "%' OR mrn = '" . $safe . "'";
+```
+
+After (`classes/PatientManager.php:38`):
+
+```php
+$sql .= " AND (first_name LIKE '%" . $safe . "%' OR last_name LIKE '%" . $safe . "%' OR mrn = '" . $safe . "')";
+```
+
+**Result:** the tenant check and any status filter now apply to every keyword match.
+
+**Evidence:** `logs/app.log:4` records the reported search returning 2 rows for tenant 1 instead of 1, including a tenant 2 row. `docs/architecture.md:23` requires every patient query to be limited to the logged-in tenant.
+
+### Bug 2: The Pending filter was ignored
+
+**Cause:** the code compared the status text with the number `0`. In PHP 5.6, `'pending' != 0` is false, so the filter was skipped. `active` and `inactive` were affected too. In PHP 8, the same comparison is true.
+
+Before (original line 45):
+
+```php
+if ($status != '' && $status != 0) {
+```
+
+After (`classes/PatientManager.php:45`):
+
+```php
+if ((string)$status !== '' && (string)$status !== '0') {
+```
+
+**Result:** this check gives the same result on PHP 5.6 and PHP 8.3:
+
+| `status` value | Result |
+|---|---|
+| `pending`, `active` or `inactive` | Only patients with that status |
+| `''`, `'0'` or missing | All statuses for the current tenant |
+
+`public/patients.php:31` passes `null` when `status` is missing. The `(string)` cast turns it into `''`, so the page still shows all statuses.
+
+## Scope
+
+- `public/patients.php` and `config/db.php` did not need changes.
+- `logs/app.log` and `docs/architecture.md` were used only as references.
+- No new features, methods, database changes or PHP 8.3 migration work were added.
+
+## Acceptance criteria
+
+| Criterion | Status |
+|---|---|
+| Searching `Chua` as tenant 1 returns only MRN-1001 | Fixed in code, not tested |
+| `status=pending` as tenant 1 returns only MRN-1003 | Fixed in code, not tested |
+| Same behaviour on PHP 5.6 and PHP 8.3 | **Open.** The status check is compatible, but the page cannot run on PHP 8.3 |
+| Automated regression tests | **Open.** Not added because this work was limited to the bug fix |
+
+On PHP 8.3, the page is blocked by the removed `mysql_*` functions (for example, `config/db.php:23`), the PHP 4-style constructor (`classes/PatientManager.php:21`) and `each()` (`classes/PatientManager.php:60`). These need separate migration work.
+
+## Manual checks (PHP 5.6)
+
+Use the original seed data and log in as `admin_sunrise` (tenant 1). Open each path below from the app's base address. Expected results come from reading the code and `database/seed_tables.sql`. **No check should show a tenant 2 patient.**
+
+| # | Path | Expected patients | Actual | Pass/Fail |
+|---|---|---|---|---|
+| 1 | `patients.php?q=Chua&status=` | MRN-1001 only | | |
+| 2 | `patients.php?q=MRN-2001&status=` | None | | |
+| 3 | `patients.php?q=Chua&status=active` | MRN-1001 only | | |
+| 4 | `patients.php?q=Chua&status=pending` | None | | |
+| 5 | `patients.php?q=&status=pending` | MRN-1003 only | | |
+| 6 | `patients.php?q=&status=active` | MRN-1001 and MRN-1002 | | |
+| 7 | `patients.php?q=&status=inactive` | MRN-1004 only | | |
+| 8 | `patients.php?q=&status=` | MRN-1001 to MRN-1004 | | |
+| 9 | `patients.php?q=&status=0` | MRN-1001 to MRN-1004 | | |
+| 10 | `patients.php` | MRN-1001 to MRN-1004 | | |
+
+Check 10 may show "Undefined index" notices if PHP notices are turned on. The page did this before the fix.
+
+- **Tested by**:
+- **Date**:
+- **Result**:
+
+Record MRNs only. Do not add national IDs, dates of birth or contact details.
+
+## Separate issue (not changed)
+
+`classes/PatientManager.php:105` logs the full patient form data, and `logs/app.log:3` contains a plain-text `national_id`. This breaks the rule in `docs/architecture.md:24` and needs its own ticket. Do not copy that log entry into tickets, chats or AI prompts.

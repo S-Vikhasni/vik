@@ -1,0 +1,32 @@
+version: "3.8"
+
+services:
+  php56-legacy:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php56
+    container_name: medcare_php56
+    ports:
+      - "8056:80"
+    env_file:
+      - .env
+    environment:
+      # config.php reads DB_NAME; .env defines it as DB_NAME_MIGRATED
+      DB_NAME: "${DB_NAME_MIGRATED:?DB_NAME_MIGRATED is not set in .env}"
+    volumes:
+      - .:/var/www/html
+
+  php83-target:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.php83
+    container_name: medcare_php83
+    ports:
+      - "8083:80"
+    env_file:
+      - .env
+    environment:
+      # config.php reads DB_NAME; .env defines it as DB_NAME_MIGRATED
+      DB_NAME: "${DB_NAME_MIGRATED:?DB_NAME_MIGRATED is not set in .env}"
+    volumes:
+      - .:/var/www/html

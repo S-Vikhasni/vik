@@ -1,0 +1,139 @@
+# MED-102 Output: Clinic Check When Scheduling Appointments
+
+- **Original ticket**: `tickets/MED-102_change_request_appointment_reminder.md`
+- **Type**: Change Request (Medium Priority). This work covers only the bug found in the QA audit.
+- **Status**: Bug fixed in the code. **Not run or tested.** The summary bar and follow-up filter are not included.
+- **Code changed**: `public/appointments.php`, only the schedule request code
+
+Paths are relative to `training/`. Line numbers refer to the fixed code unless marked "original".
+
+## Confirmed finding
+
+### Bug: An appointment could use another clinic's patient or doctor
+
+**Cause:** the page takes `patient_id` and `doctor_id` from the request and converts them to integers (`public/appointments.php:16-17`). It saved them with the logged-in user's `tenant_id` without checking that they belonged to that clinic.
+
+The database does not prevent this. Its foreign keys (`database/schema_legacy_tables.sql:86-87`) only check that the patient and user IDs exist. `config/db.php:37-44` runs the SQL as given and does not add a tenant check.
+
+**Impact:** a logged-in user could submit another clinic's patient ID. The appointment list would then show that patient's name and MRN, because it finds patients by ID only (line 41). Doctor names could be exposed in the same way (line 42).
+
+Before (original lines 23 and 28; the `INSERT` between them is unchanged):
+
+```php
+// Note: Missing check that $patient_id and $doctor_id belong to $tenant_id!
+...
+if (db_query($sql)) {
+```
+
+After (`public/appointments.php:23-25` and `31`):
+
+```php
+// MED-102: the patient and doctor must both belong to the logged-in tenant.
+$patient_in_tenant = db_fetch_all(db_query("SELECT id FROM patients WHERE id = $patient_id AND tenant_id = $tenant_id"));
+$doctor_in_tenant  = db_fetch_all(db_query("SELECT id FROM users WHERE id = $doctor_id AND tenant_id = $tenant_id"));
+...
+if ($patient_in_tenant && $doctor_in_tenant && db_query($sql)) {
+```
+
+**Result:**
+
+| Patient in this clinic | `doctor_id` user in this clinic | Result |
+|---|---|---|
+| Yes | Yes | The `INSERT` runs as before |
+| No | Yes | Not saved |
+| Yes | No | Not saved |
+| No | No | Not saved |
+
+- Rejected requests show the existing message, `Could not schedule appointment.` It does not reveal whether an ID exists in another clinic.
+- If a check query fails, `db_fetch_all()` returns an empty array (`config/db.php:46-50`), so the appointment is not saved.
+- All three values used in the checks are integers. The tenant ID comes from the session (`includes/auth.php:49-51`), not the request.
+
+**Evidence:** the ticket reports the missing check, and a comment on original line 23 confirmed it. `docs/architecture.md:23` requires tenant isolation for patients and appointments. `logs/app.log` has no entry for this bug. Its line 4 is about the MED-101 patient search.
+
+## Scope
+
+- `config/db.php` did not need changes. The fix uses its existing functions.
+- `logs/app.log` and `docs/architecture.md` were used only as references. The schema, seed data and `includes/auth.php` were also read to confirm column names, test IDs and where the tenant ID comes from.
+- The only added logic is the missing clinic check. No new features, functions, messages, database changes or PDO/PHP 8.3 migration work were added.
+
+## Ticket items
+
+| Item | Status |
+|---|---|
+| Check that the patient and doctor belong to the clinic | Fixed in code, not tested |
+| Total scheduled appointments | **Not done.** New feature |
+| Total projected fees | **Not done.** New feature |
+| Quick filter for `follow_up` visits | **Not done.** New feature |
+
+## Open questions
+
+The first two come from the ticket and were not decided here:
+
+1. Should cancelled or `no_show` appointments be excluded from projected fees?
+2. Should doctors see only their own appointments, or all clinic appointments?
+
+The ticket also asks whether to use PDO or stay compatible with `db.php`. This fix uses `db.php` because it was limited to the bug. The choice for the new features is still open.
+
+The fix also raises this question:
+
+- Should `doctor_id` accept only active users with the `doctor` role? The ticket asks only for a clinic check, so any user in the same clinic is still accepted, including a receptionist or an inactive user.
+
+## Manual checks (PHP 5.6)
+
+Use a **test database** with the original seed data, not production. Check 1 adds an appointment, so restore the seed data afterwards. Expected results come from reading the code and `database/seed_tables.sql`.
+
+Seed data used:
+
+| | Tenant 1 | Tenant 2 |
+|---|---|---|
+| Patient ID | 1 | 5 |
+| Doctor's user ID | 2 | 5 |
+
+The page has no scheduling form. To send a request:
+
+1. Log in as `admin_sunrise` (tenant 1) and open `appointments.php`.
+2. Open the browser console on that page.
+3. Run the code below, changing the two IDs for each check.
+
+```js
+fetch('appointments.php', {
+  method: 'POST',
+  credentials: 'same-origin',
+  body: new URLSearchParams({
+    action: 'schedule',
+    patient_id: '1',
+    doctor_id: '2',
+    appointment_date: '2026-12-15 10:00:00',
+    visit_type: 'follow_up',
+    chief_complaint: 'MED-102 test',
+    consultation_fee: '50.00'
+  })
+}).then(r => r.text()).then(html =>
+  console.log(new DOMParser().parseFromString(html, 'text/html').querySelector('strong').textContent)
+);
+```
+
+The console shows the page's message. After each check, reload `appointments.php` and count the rows. There are 4 rows at the start. Run the checks in order.
+
+| # | `patient_id` | `doctor_id` | Case | Expected message | Expected rows | Actual | Pass/Fail |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 | 2 | Both in tenant 1 | `Appointment scheduled.` | 5 | | |
+| 2 | 5 | 2 | Patient in tenant 2 | `Could not schedule appointment.` | 5 | | |
+| 3 | 1 | 5 | Doctor in tenant 2 | `Could not schedule appointment.` | 5 | | |
+| 4 | 5 | 5 | Both in tenant 2 | `Could not schedule appointment.` | 5 | | |
+| 5 | 9999 | 2 | Patient does not exist | `Could not schedule appointment.` | 5 | | |
+| 6 | 1 | 9999 | Doctor does not exist | `Could not schedule appointment.` | 5 | | |
+
+Checks 2 to 4 confirm the fix. Checks 5 and 6 should have the same result before and after the fix, because the foreign keys already reject IDs that do not exist.
+
+- **Tested by**:
+- **Date**:
+- **Result**:
+
+Do not record patient names, national IDs, dates of birth or contact details.
+
+## Separate issues (not changed)
+
+1. **Existing appointments:** this fix only checks new appointments. Any existing appointment with another clinic's patient or doctor will still appear, because the list's joins (`public/appointments.php:41-42`) do not check the patient's or doctor's `tenant_id`. No database was checked, so it is not known whether any exist. This needs a data check and a follow-up ticket.
+2. **Request format:** the ticket says `POST /appointments.php?action=schedule`, but line 15 reads `action` from the POST body. A request with `action` only in the URL does not schedule an appointment. Confirm which format is intended.
+3. **PHP 8.3:** the page still cannot run on PHP 8.3 because `config/db.php` uses the removed `mysql_*` functions (for example, line 23). This needs separate migration work.
